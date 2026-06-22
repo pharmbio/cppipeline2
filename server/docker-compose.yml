@@ -15,7 +15,7 @@ services:
       DEBUG: ${DEBUG}
       DB_PASS: ${DB_PASS}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL}
-      HPC_CLUSTER: ${HPC_CLUSTER}
+      CLUSTER: ${CLUSTER}
 
     volumes:
       - ./debug_configs.yaml:/cpp/debug_configs.yaml:ro

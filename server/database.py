@@ -310,13 +310,14 @@ class Database:
             if conn:
                 self.release_connection(conn)
 
-    def get_new_analyses(self) -> List[Analysis]:
+    def get_new_analyses(self, cluster: str) -> List[Analysis]:
         logging.info('Fetching new analyses')
         query = (
             "SELECT * "
             "FROM image_sub_analyses_v1 "
             "WHERE start IS NULL "
             "AND error IS NULL "
+            "AND (meta->>'run_location') = %(cluster)s "
             "ORDER BY priority, sub_id"
         )
         analyses: List[Analysis] = []
@@ -325,7 +326,7 @@ class Database:
             conn = self.get_connection()
             with conn.cursor(cursor_factory=RealDictCursor) as cursor:
                 logging.debug(query)
-                cursor.execute(query)
+                cursor.execute(query, {"cluster": cluster})
                 results = cursor.fetchall()
                 analyses = [Analysis(data) for data in results]
         except Exception as e:

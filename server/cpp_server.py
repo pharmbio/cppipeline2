@@ -23,6 +23,9 @@ import time
 import pandas as pd
 import pyarrow
 import subprocess
+import threading
+import kubernetes
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional, Tuple
 
 from database import Database
@@ -38,6 +41,11 @@ import error_utils
 # Cache of per-sub-analysis job dir states to avoid
 # re-checking finished/errored jobs on every scan.
 _JOB_SCAN_CACHE = {}
+
+# Background executor for merge/move/insert work; serialised to 1 thread.
+_finalize_executor_kube = ThreadPoolExecutor(max_workers=1)
+_finalize_in_flight_subs_kube: set = set()
+_finalize_in_flight_subs_kube_lock = threading.Lock()
 
 def _list_subdirs(path: str) -> List[str]:
     try:
@@ -415,9 +423,9 @@ def copy_dependant_results_to_input(to_dir, from_dir):
             logging.debug(f"File {source} skipped due to not matching include suffixes.")
 
 
-def fetch_finished_subanalyses_hpc(cluster: str) -> Dict[int, List[Dict[str, Any]]]:
+def fetch_finished_subanalyses(cluster: str) -> Dict[int, List[Dict[str, Any]]]:
     """
-    Find sub-analyses (HPC) where all jobs have finished.
+    Find sub-analyses where all jobs have finished.
 
     - Queries unfinished, non-error sub_analyses for the selected run_location.
     - Scans /cpp_work/output/<sub_id>/ for job directories created by this server.
@@ -425,7 +433,7 @@ def fetch_finished_subanalyses_hpc(cluster: str) -> Dict[int, List[Dict[str, Any
     - Updates progress via Database.set_status(..., "progress", ...).
     - Returns dict keyed by sub_id: { sub_id: [ {"metadata": {"name", "sub_id", "analysis_id"}}, ... ] }
     """
-    logging.info("Inside fetch_finished_subanalyses_hpc")
+    logging.info("Inside fetch_finished_subanalyses for cluster=%s", cluster)
 
     # get unfinished subs from db
     db = Database.get_instance()
@@ -443,13 +451,13 @@ def fetch_finished_subanalyses_hpc(cluster: str) -> Dict[int, List[Dict[str, Any
                 "  AND (meta->>'run_location') = %s "
                 "ORDER BY sub_id"
             )
-            logging.debug(f"fetch_finished_subanalyses_hpc query: {query} cluster: {cluster}")
+            logging.debug(f"fetch_finished_subanalyses query: {query} cluster: {cluster}")
             cur.execute(query, [cluster])
             unfinished_subs = cur.fetchall()
             sub_ids_for_logging = [row["sub_id"] for row in unfinished_subs]
             logging.info(f"unfinished_subs in database (sub_ids): {sub_ids_for_logging}")
     except Exception as e:
-        logging.error("fetch_finished_subanalyses_hpc: DB query failed; cluster=%s", cluster, exc_info=True)
+        logging.error("fetch_finished_subanalyses: DB query failed; cluster=%s", cluster, exc_info=True)
     finally:
         if conn:
             db.release_connection(conn)
@@ -541,16 +549,25 @@ def fetch_finished_subanalyses_hpc(cluster: str) -> Dict[int, List[Dict[str, Any
                 analysis.sub_id,
             )
 
-        # A global/top-level "finished" marker always means the sub-analysis is done,
-        # regardless of how many jobs finished or errored. Job counts are only used
-        # for progress estimation above.
         try:
-            finished_marker = os.path.join(analysis.sub_output_dir, "finished")
-            if os.path.exists(finished_marker):
-                finished_by_sub[analysis.sub_id] = finished_list
-                _JOB_SCAN_CACHE.pop(analysis.sub_id, None)
+            if cluster == 'pharmbio':
+                # Kube: done when all job-level finished markers are present
+                if total_jobs is not None and total_jobs > 0 and successful_jobs >= total_jobs:
+                    logging.info(
+                        "All jobs finished; sub_id=%s successful=%d total=%d",
+                        analysis.sub_id, successful_jobs, total_jobs,
+                    )
+                    finished_by_sub[analysis.sub_id] = finished_list
+                    _JOB_SCAN_CACHE.pop(analysis.sub_id, None)
+            else:
+                # HPC: done when a top-level finished marker exists at sub_output_dir/finished
+                finished_marker = os.path.join(analysis.sub_output_dir, "finished")
+                if os.path.exists(finished_marker):
+                    logging.info("Top-level finished marker found; sub_id=%s", analysis.sub_id)
+                    finished_by_sub[analysis.sub_id] = finished_list
+                    _JOB_SCAN_CACHE.pop(analysis.sub_id, None)
         except Exception:
-            logging.warning("Failed checking top-level finished marker for sub_id=%s", analysis.sub_id)
+            logging.warning("Failed checking completion for sub_id=%s", analysis.sub_id)
 
     finished_sub_ids = sorted(finished_by_sub.keys())
     logging.info(
@@ -561,12 +578,286 @@ def fetch_finished_subanalyses_hpc(cluster: str) -> Dict[int, List[Dict[str, Any
     return finished_by_sub
 
 
+def get_kube_namespace() -> str:
+    return 'cpp'
+
+
+def init_kube_connection() -> None:
+    """Load kube credentials from ~/.kube/config (debug) or in-cluster service account."""
+    if is_debug():
+        kube_cfg = pathlib.Path.home() / '.kube' / 'config'
+        logging.debug("DEBUG: loading kubeconfig from %s", kube_cfg)
+        kubernetes.config.load_kube_config(str(kube_cfg))
+    else:
+        logging.debug("Production: loading in-cluster service account")
+        kubernetes.config.load_incluster_config()
+    loaded = kubernetes.client.Configuration.get_default_copy()
+    kubernetes.client.Configuration.set_default(loaded)
+    logging.info("Kubernetes client configured: %s", loaded.host)
+
+
+def kube_running_jobs() -> int:
+    """Count pharmbio sub-analyses started but not yet finished."""
+    db = Database.get_instance()
+    conn = db.get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM image_sub_analyses"
+                " WHERE start IS NOT NULL AND result IS NULL"
+                " AND (meta->>'run_location') = 'pharmbio'"
+            )
+            row = cur.fetchone()
+            return row[0] if row else 0
+    except Exception:
+        logging.warning("kube_running_jobs: DB query failed", exc_info=True)
+        return 0
+    finally:
+        db.release_connection(conn)
+
+
+def is_kube_queue_empty() -> bool:
+    """Return True if no jobs are pending (unstarted) in the kube namespace."""
+    try:
+        job_list = kubernetes.client.BatchV1Api().list_namespaced_job(namespace=get_kube_namespace())
+        for job in job_list.items:
+            if job.status.start_time is None:
+                logging.debug("is_kube_queue_empty: found pending job %s", job.metadata.name)
+                return False
+        return True
+    except Exception:
+        logging.warning("is_kube_queue_empty: API call failed, assuming queue non-empty", exc_info=True)
+        return False
+
+
+def make_cellprofiler_kube_yaml(
+    analysis: Analysis,
+    job_name: str,
+    imageset_file: str,
+    output_path: str,
+) -> dict:
+    """Build a Kubernetes Job spec dict for a CellProfiler worker."""
+    cp_version = analysis.cellprofiler_version or "v4.2.5-cellpose2.0"
+    tag = "latest" if is_debug() else "stable"
+    docker_image = f"ghcr.io/pharmbio/cpp_worker:{cp_version}-{tag}"
+    priority_class = "high-priority-cpp" if analysis.priority == 1 else "low-priority-cpp"
+    namespace = get_kube_namespace()
+    job_timeout = analysis.job_timeout
+
+    return yaml.safe_load(f"""
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {job_name}
+  namespace: {namespace}
+  labels:
+    pod-type: cpp
+    app: cpp-worker
+    analysis_id: "{analysis.id}"
+    sub_analysis_id: "{analysis.sub_id}"
+  annotations:
+    pipeline_file: "{analysis.pipeline_file}"
+    imageset_file: "{imageset_file}"
+    output_path: "{output_path}"
+    job_timeout: "{job_timeout}"
+    docker_image: "{docker_image}"
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        pod-type: cpp
+        app: cpp-worker
+        analysis_id: "{analysis.id}"
+        sub_analysis_id: "{analysis.sub_id}"
+    spec:
+      nodeSelector:
+        pipelineNode: "true"
+      priorityClassName: {priority_class}
+      securityContext:
+        runAsUser: 20000
+        fsGroup: 20000
+      containers:
+      - name: cpp-worker
+        image: {docker_image}
+        imagePullPolicy: Always
+        command: ["/cpp_worker.sh"]
+        env:
+        - name: PIPELINE_FILE
+          value: {analysis.pipeline_file}
+        - name: IMAGESET_FILE
+          value: {imageset_file}
+        - name: OUTPUT_PATH
+          value: {output_path}
+        - name: JOB_TIMEOUT
+          value: "{job_timeout}"
+        - name: PLUGINS_DIR
+          value: {analysis.plugins_dir}
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: TMPDIR
+          value: /tmp
+        - name: XDG_CACHE_HOME
+          value: /tmp/.cache
+        - name: NUMBA_CACHE_DIR
+          value: /tmp/numba
+        volumeMounts:
+        - mountPath: /share/mikro/
+          name: mikroimages
+        - mountPath: /share/mikro2/
+          name: mikroimages2
+        - mountPath: /share/mikro3/
+          name: mikroimages3
+        - mountPath: /share/mikro4/
+          name: mikroimages4
+        - mountPath: /cpp_work
+          name: cpp2
+        - mountPath: /share/data/external-datasets
+          name: externalimagefiles
+        - mountPath: /tmp
+          name: tmpfs
+      restartPolicy: Never
+      volumes:
+      - name: mikroimages
+        persistentVolumeClaim:
+          claimName: micro-images-pvc
+      - name: mikroimages2
+        persistentVolumeClaim:
+          claimName: micro2-images-pvc
+      - name: mikroimages3
+        persistentVolumeClaim:
+          claimName: micro3-images-pvc
+      - name: mikroimages4
+        persistentVolumeClaim:
+          claimName: micro4-images-pvc
+      - name: cpp2
+        persistentVolumeClaim:
+          claimName: cpp2-pvc
+      - name: externalimagefiles
+        persistentVolumeClaim:
+          claimName: external-images-pvc
+      - name: tmpfs
+        emptyDir:
+          medium: Memory
+          sizeLimit: 5Gi
+""")
+
+
+def handle_analysis_cellprofiler_kube(analysis: Analysis):
+    """Submit a CellProfiler sub-analysis as Kubernetes Jobs."""
+    logging.info("handle_analysis_cellprofiler_kube: sub_id=%s analysis_id=%s", analysis.sub_id, analysis.id)
+
+    if not analysis.plate_acquisition_id:
+        raise ValueError(f"Missing plate_acquisition_id for sub_id {analysis.sub_id}")
+
+    if not analysis.is_plate_acquisition_finished:
+        Database.get_instance().set_status(
+            analysis.id, analysis.sub_id, "messages",
+            "analysis submitted before plate acquisition was finished",
+        )
+
+    os.makedirs(analysis.sub_input_dir, exist_ok=True)
+    os.makedirs(analysis.sub_output_dir, exist_ok=True)
+
+    imgset_batches = analysis.get_imgset_batches()
+    if not imgset_batches:
+        raise ValueError(f"No image sets found for sub_id {analysis.sub_id}")
+
+    total_imgsets = sum(len(batch) for batch in imgset_batches)
+    if total_imgsets == 0:
+        raise ValueError("No images found for this combination of wells, sites, zplanes, plate-acq-id etc")
+
+    channel_map = analysis.get_channelmap()
+    n_jobs = len(imgset_batches)
+    k8s_batch_api = kubernetes.client.BatchV1Api()
+    namespace = get_kube_namespace()
+
+    for i, imgsets in enumerate(imgset_batches):
+        jn = JobName(sub_id=analysis.sub_id, job_number=i, n_jobs=n_jobs, analysis_id=analysis.id)
+        job_name = jn.to_folder_name()
+        imageset_file = f"{analysis.sub_input_dir}/{job_name}.csv"
+        output_path = f"{analysis.sub_output_dir}/{job_name}/"
+
+        imageset_content = make_imgset_csv(
+            imgsets=imgsets, channel_map=channel_map,
+            sub_analysis_input_dir=analysis.sub_input_dir, use_icf=analysis.use_icf,
+        )
+        os.makedirs(os.path.dirname(imageset_file), exist_ok=True)
+        with open(imageset_file, 'w') as f:
+            f.write(imageset_content)
+
+        job_yaml = make_cellprofiler_kube_yaml(analysis, job_name, imageset_file, output_path)
+
+        yaml_file = f"{analysis.sub_input_dir}/{job_name}.yaml"
+        with open(yaml_file, 'w') as f:
+            yaml.dump(job_yaml, f, default_flow_style=False)
+
+        resp = k8s_batch_api.create_namespaced_job(body=job_yaml, namespace=namespace)
+        logging.debug("Kube job created: %s", resp.metadata.name)
+
+    analysis.add_status_jobid(f"kube-{analysis.sub_id}")
+    analysis.timestamp_started()
+
+
+def merge_sub_analysis_csvs_to_parquet(analysis: Analysis) -> None:
+    """Concatenate per-job CSV outputs into per-filename Parquet files in the sub-analysis output dir."""
+    logging.info("merge_sub_analysis_csvs_to_parquet: sub_id=%s", analysis.sub_id)
+    sub_analysis_path = analysis.sub_output_dir
+
+    all_csv_files = list(pathlib.Path(sub_analysis_path).rglob("*.csv"))
+    filename_dict: Dict[str, List[pathlib.Path]] = {}
+    for file in all_csv_files:
+        filename_dict.setdefault(file.name, []).append(file)
+
+    excludes = ["qcRAW_experiment_", "icf_experiment_", "_experiment.csv", "Experiment.csv"]
+    for exclude in excludes:
+        for key in list(filename_dict.keys()):
+            if exclude in key:
+                del filename_dict[key]
+
+    for filename, files in filename_dict.items():
+        start = time.time()
+        tmp_csvfile = f"/tmp/{filename}.merged.csv.tmp"
+        try:
+            with open(tmp_csvfile, 'w') as csvout:
+                header_written = False
+                for count, file in enumerate(files):
+                    with open(file) as f:
+                        if header_written:
+                            next(f)
+                        for row in f:
+                            csvout.write(row)
+                            header_written = True
+                    if count % 500 == 0:
+                        logging.info("%d/%d %s", count, len(files), filename)
+
+            logging.info("CSV merge done: %s (%.3fs)", filename, time.time() - start)
+            pyarrow.set_cpu_count(5)
+            df = pd.read_csv(tmp_csvfile, engine="c")
+            os.remove(tmp_csvfile)
+            df = df.astype({c: str(df[c].dtype).replace('64', '32') for c in df.columns})
+            parquet_name = os.path.splitext(filename)[0] + '.parquet'
+            parquet_path = os.path.join(sub_analysis_path, parquet_name)
+            df.to_parquet(parquet_path, engine="pyarrow")
+            logging.info("Parquet saved: %s (%.3fs)", parquet_path, time.time() - start)
+        except Exception:
+            logging.error("merge_sub_analysis_csvs_to_parquet failed for %s", filename, exc_info=True)
+            raise
+        finally:
+            if os.path.exists(tmp_csvfile):
+                os.remove(tmp_csvfile)
+
+
 def handle_new_analyses(cluster: str):
     logging.info(f'Inside handle_new_analyses for cluster={cluster}')
 
-    analyses = Database.get_instance().get_new_analyses()
+    analyses = Database.get_instance().get_new_analyses(cluster=cluster)
 
-    # first run through all and check for unstarted on hpc (dardel)
     for analysis in analyses:
         if analysis.is_cellprofiler_analysis:
             #logging.debug(f"Selected analysis {analysis.id} analysis.run_location {analysis.run_location} for cluster '{cluster}'")
@@ -587,7 +878,21 @@ def handle_new_analyses(cluster: str):
                                 str(getattr(analysis, 'invalid_reason', 'Invalid analysis')),
                             )
                             continue
-                        handle_analysis_cellprofiler_hpc(analysis, run_location=cluster)
+                        if cluster == 'pharmbio':
+                            max_kube_jobs = CONFIG.cluster.get('pharmbio', {}).get('max_jobs', 100)
+                            inflight = kube_running_jobs()
+                            if inflight >= max_kube_jobs and analysis.priority != 1:
+                                logging.info(
+                                    "Kube throttle: %d in-flight >= %d max; stopping submission.",
+                                    inflight, max_kube_jobs,
+                                )
+                                break
+                            if not is_kube_queue_empty() and analysis.priority != 1:
+                                logging.info("Kube queue has pending jobs; stopping submission.")
+                                break
+                            handle_analysis_cellprofiler_kube(analysis)
+                        else:
+                            handle_analysis_cellprofiler_hpc(analysis, run_location=cluster)
                     except Exception as e:
                         logging.error(
                             "handle_new_analyses: sub-analysis failed; sub_id=%s analysis_id=%s",
@@ -993,6 +1298,43 @@ def insert_sub_analysis_results_to_db(analysis: Analysis, files_created: Optiona
             db.release_connection(conn)
 
 
+def submit_finalize_sub_analysis_kube(
+    analysis: Analysis,
+    job_list: List[Dict[str, Any]],
+    merge_csvs: bool = False,
+) -> bool:
+    """
+    Submit merge/move/insert work for a completed sub-analysis to the background
+    thread.  Returns False (and skips) if the sub_id is already in-flight.
+    """
+    with _finalize_in_flight_subs_kube_lock:
+        if analysis.sub_id in _finalize_in_flight_subs_kube:
+            logging.debug("sub_id=%s already in-flight; skipping", analysis.sub_id)
+            return False
+        _finalize_in_flight_subs_kube.add(analysis.sub_id)
+
+    def worker() -> None:
+        try:
+            if merge_csvs:
+                merge_sub_analysis_csvs_to_parquet(analysis)
+            move_job_results_to_storage(analysis, job_list)
+            insert_sub_analysis_results_to_db(analysis)
+        except Exception as e:
+            logging.error(
+                "finalize sub-analysis failed; sub_id=%s analysis_id=%s",
+                analysis.sub_id,
+                analysis.id,
+                exc_info=True,
+            )
+            Database.get_instance().set_sub_analysis_error(analysis, str(e))
+        finally:
+            with _finalize_in_flight_subs_kube_lock:
+                _finalize_in_flight_subs_kube.discard(analysis.sub_id)
+
+    _finalize_executor_kube.submit(worker)
+    return True
+
+
 def handle_finished_analyses(cluster: str) -> None:
     """
     Walk unfinished parent analyses and mark them finished if all sub-analyses
@@ -1131,53 +1473,32 @@ def run_server_processing() -> None:
 
 def run_server_processing_kube(cluster: str) -> None:
     """
-    Execute a single server iteration: submit new analyses, pick up finished
-    sub-analyses, finalize them, and optionally attempt to finish parent analyses.
+    Execute a single server iteration for the pharmbio Kubernetes cluster:
+    submit new analyses, pick up finished sub-analyses (via filesystem markers),
+    merge CSVs to Parquet, move results to storage, and finalize parent analyses.
     """
     try:
-
-        # Submit or prepare new analyses for selected cluster
         handle_new_analyses(cluster)
 
-        # Scan for finished sub-analyses (for selected cluster) and finalize them
-        finished_subs = fetch_finished_subanalyses_hpc(cluster)
+        finished_subs = fetch_finished_subanalyses(cluster)
         for sub_id, job_list in finished_subs.items():
             if not job_list:
-                logging.warning(f"Finished sub-analysis '{sub_id}' has empty job list; skipping finalize.")
+                logging.warning("Finished sub-analysis '%s' has empty job list; skipping.", sub_id)
                 continue
 
             analysis = Database.get_instance().get_analysis(sub_id)
             if not analysis:
-                logging.warning(f"Analysis for sub_id {sub_id} not found; skipping finalize.")
+                logging.warning("Analysis for sub_id %s not found; skipping.", sub_id)
                 continue
 
-            try:
-                move_job_results_to_storage(analysis, job_list)
-                # Discover files directly from results dir to persist in DB
-                insert_sub_analysis_results_to_db(analysis)
-            except Exception as e:
-                # Log with context and mark this sub-analysis as errored, then continue
-                logging.error(
-                    "finalize sub-analysis failed; sub_id=%s analysis_id=%s",
-                    sub_id,
-                    analysis.id if analysis else None,
-                    exc_info=True,
-                )
-                Database.get_instance().set_sub_analysis_error(analysis, str(e))
-                continue
+            submit_finalize_sub_analysis_kube(analysis, job_list, merge_csvs=True)
 
-        # Optionally mark full analyses finished for the selected cluster
         handle_finished_analyses(cluster)
 
-        # Update database with hpc job status for the selected cluster
-        hpc_utils.update_hpc_job_status(cluster)
-
-    except (psycopg2.Error) as dberr:
-        logging.exception(dberr)
-        logging.error("run_server_processing: database error", exc_info=True)
-    except Exception as e:
-        logging.exception(e)
-        logging.error("run_server_processing failed", exc_info=True)
+    except psycopg2.Error:
+        logging.error("run_server_processing_kube: database error", exc_info=True)
+    except Exception:
+        logging.error("run_server_processing_kube failed", exc_info=True)
 
 
 def run_server_processing_hpc(cluster: str) -> None:
@@ -1191,7 +1512,7 @@ def run_server_processing_hpc(cluster: str) -> None:
         handle_new_analyses(cluster)
 
         # Scan for finished sub-analyses (for selected cluster) and finalize them
-        finished_subs = fetch_finished_subanalyses_hpc(cluster)
+        finished_subs = fetch_finished_subanalyses(cluster)
         for sub_id, job_list in finished_subs.items():
             if not job_list:
                 logging.warning(f"Finished sub-analysis '{sub_id}' has empty job list; skipping finalize.")
@@ -1202,20 +1523,7 @@ def run_server_processing_hpc(cluster: str) -> None:
                 logging.warning(f"Analysis for sub_id {sub_id} not found; skipping finalize.")
                 continue
 
-            try:
-                move_job_results_to_storage(analysis, job_list)
-                # Discover files directly from results dir to persist in DB
-                insert_sub_analysis_results_to_db(analysis)
-            except Exception as e:
-                # Log with context and mark this sub-analysis as errored, then continue
-                logging.error(
-                    "finalize sub-analysis failed; sub_id=%s analysis_id=%s",
-                    sub_id,
-                    analysis.id if analysis else None,
-                    exc_info=True,
-                )
-                Database.get_instance().set_sub_analysis_error(analysis, str(e))
-                continue
+            submit_finalize_sub_analysis_kube(analysis, job_list)
 
         # Optionally mark full analyses finished for the selected cluster
         handle_finished_analyses(cluster)
@@ -1248,6 +1556,9 @@ def main():
     logging.info("cpp_server starting; debug=%s", is_debug())
 
     init_new_db()
+
+    if get_cluster() == 'pharmbio':
+        init_kube_connection()
 
     # Start continuous loop; callers may import and call run_server_processing() directly.
     try:
