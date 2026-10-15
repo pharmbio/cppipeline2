@@ -43,9 +43,9 @@ import error_utils
 _JOB_SCAN_CACHE = {}
 
 # Background executor for merge/move/insert work; serialised to 1 thread.
-_finalize_executor_kube = ThreadPoolExecutor(max_workers=1)
-_finalize_in_flight_subs_kube: set = set()
-_finalize_in_flight_subs_kube_lock = threading.Lock()
+_finalize_executor = ThreadPoolExecutor(max_workers=1)
+_finalize_in_flight_subs: set = set()
+_finalize_in_flight_subs_lock = threading.Lock()
 
 def _list_subdirs(path: str) -> List[str]:
     try:
@@ -127,6 +127,17 @@ def _scan_sub_jobs(analysis: Analysis) -> Tuple[List[Dict[str, Any]], Optional[i
     successful_jobs = len(cached_finished)
     error_jobs = len(cached_error)
     return finished_list, total_jobs, successful_jobs, error_jobs
+
+def _get_max_errors_cached(analysis: Analysis) -> int:
+    """
+    Return analysis.max_errors, cached in the sub's scan cache entry since the
+    default (1% of planned jobs) requires re-querying the image sets.
+    """
+    cache = _JOB_SCAN_CACHE.setdefault(analysis.sub_id, {"finished": set(), "error": set()})
+    if "max_errors" not in cache:
+        cache["max_errors"] = analysis.max_errors
+    return cache["max_errors"]
+
 
 def _parse_elapsed_to_timedelta(elapsed_str: str) -> Optional[datetime.timedelta]:
     """
@@ -505,8 +516,7 @@ def fetch_finished_subanalyses(cluster: str) -> Dict[int, List[Dict[str, Any]]]:
         # Second: scan job dirs (with caching) to determine finished and errored jobs
         finished_list, total_jobs, successful_jobs, error_jobs = _scan_sub_jobs(analysis)
 
-        # Treat both finished and errored jobs as contributing to "done" count;
-        # max_errors is not used in the completion logic here.
+        # Treat both finished and errored jobs as contributing to "done" count
         effective_done = successful_jobs + error_jobs
 
         if total_jobs is not None:
@@ -551,11 +561,29 @@ def fetch_finished_subanalyses(cluster: str) -> Dict[int, List[Dict[str, Any]]]:
 
         try:
             if cluster == 'pharmbio':
-                # Kube: done when all job-level finished markers are present
-                if total_jobs is not None and total_jobs > 0 and successful_jobs >= total_jobs:
+                # Kube: abort early once errored jobs exceed max_errors
+                if error_jobs > 0:
+                    max_errors = _get_max_errors_cached(analysis)
+                    if error_jobs > max_errors:
+                        msg = (
+                            f"{error_jobs} job(s) ended with error markers, "
+                            f"more than max_errors={max_errors}"
+                        )
+                        logging.error(
+                            "Too many job errors; marking sub-analysis error; "
+                            "sub_id=%s analysis_id=%s errors=%d max_errors=%d",
+                            analysis.sub_id, analysis.id, error_jobs, max_errors,
+                        )
+                        Database.get_instance().set_sub_analysis_error(analysis, msg)
+                        delete_kube_jobs_for_sub(analysis.sub_id)
+                        _JOB_SCAN_CACHE.pop(analysis.sub_id, None)
+                        continue
+
+                # Kube: done when every job has a finished or (tolerated) error marker
+                if total_jobs is not None and total_jobs > 0 and effective_done >= total_jobs:
                     logging.info(
-                        "All jobs finished; sub_id=%s successful=%d total=%d",
-                        analysis.sub_id, successful_jobs, total_jobs,
+                        "All jobs done; sub_id=%s successful=%d errors=%d total=%d",
+                        analysis.sub_id, successful_jobs, error_jobs, total_jobs,
                     )
                     finished_by_sub[analysis.sub_id] = finished_list
                     _JOB_SCAN_CACHE.pop(analysis.sub_id, None)
@@ -628,6 +656,38 @@ def is_kube_queue_empty() -> bool:
     except Exception:
         logging.warning("is_kube_queue_empty: API call failed, assuming queue non-empty", exc_info=True)
         return False
+
+
+def delete_kube_jobs_for_sub(sub_id: int, leave_failed: bool = True) -> None:
+    """
+    Delete the kube Jobs belonging to a sub-analysis (pending, running and
+    finished). Failed Jobs are left for debugging if leave_failed is set;
+    ttlSecondsAfterFinished cleans them up later.
+    """
+    namespace = get_kube_namespace()
+    batch = kubernetes.client.BatchV1Api()
+    try:
+        jobs = batch.list_namespaced_job(
+            namespace=namespace,
+            label_selector=f"app=cpp-worker,sub_analysis_id={sub_id}",
+        ).items
+    except Exception:
+        logging.error("delete_kube_jobs_for_sub: listing jobs failed; sub_id=%s", sub_id, exc_info=True)
+        return
+
+    deleted = 0
+    for job in jobs:
+        if leave_failed and (job.status.failed or 0) > 0:
+            continue
+        try:
+            batch.delete_namespaced_job(
+                job.metadata.name, namespace, propagation_policy="Background"
+            )
+            deleted += 1
+        except kubernetes.client.exceptions.ApiException as e:
+            if e.status != 404:
+                logging.error("Failed deleting kube job %s", job.metadata.name, exc_info=True)
+    logging.info("Deleted %d kube job(s) for sub_id=%s", deleted, sub_id)
 
 
 def make_cellprofiler_kube_yaml(
@@ -804,12 +864,18 @@ def handle_analysis_cellprofiler_kube(analysis: Analysis):
     analysis.timestamp_started()
 
 
-def merge_sub_analysis_csvs_to_parquet(analysis: Analysis) -> None:
-    """Concatenate per-job CSV outputs into per-filename Parquet files in the sub-analysis output dir."""
-    logging.info("merge_sub_analysis_csvs_to_parquet: sub_id=%s", analysis.sub_id)
+def merge_sub_analysis_csvs_to_parquet(analysis: Analysis, job_list: List[Dict[str, Any]]) -> None:
+    """
+    Concatenate per-job CSV outputs into per-filename Parquet files in the sub-analysis output dir.
+    Only the jobs in job_list (finished jobs) are merged, so partial output from errored jobs is skipped.
+    """
+    logging.info("merge_sub_analysis_csvs_to_parquet: sub_id=%s n_jobs=%d", analysis.sub_id, len(job_list))
     sub_analysis_path = analysis.sub_output_dir
 
-    all_csv_files = list(pathlib.Path(sub_analysis_path).rglob("*.csv"))
+    all_csv_files: List[pathlib.Path] = []
+    for job in job_list:
+        job_path = pathlib.Path(sub_analysis_path) / job['metadata']['name']
+        all_csv_files.extend(job_path.rglob("*.csv"))
     filename_dict: Dict[str, List[pathlib.Path]] = {}
     for file in all_csv_files:
         filename_dict.setdefault(file.name, []).append(file)
@@ -1298,7 +1364,7 @@ def insert_sub_analysis_results_to_db(analysis: Analysis, files_created: Optiona
             db.release_connection(conn)
 
 
-def submit_finalize_sub_analysis_kube(
+def submit_finalize_sub_analysis(
     analysis: Analysis,
     job_list: List[Dict[str, Any]],
     merge_csvs: bool = False,
@@ -1307,16 +1373,16 @@ def submit_finalize_sub_analysis_kube(
     Submit merge/move/insert work for a completed sub-analysis to the background
     thread.  Returns False (and skips) if the sub_id is already in-flight.
     """
-    with _finalize_in_flight_subs_kube_lock:
-        if analysis.sub_id in _finalize_in_flight_subs_kube:
+    with _finalize_in_flight_subs_lock:
+        if analysis.sub_id in _finalize_in_flight_subs:
             logging.debug("sub_id=%s already in-flight; skipping", analysis.sub_id)
             return False
-        _finalize_in_flight_subs_kube.add(analysis.sub_id)
+        _finalize_in_flight_subs.add(analysis.sub_id)
 
     def worker() -> None:
         try:
             if merge_csvs:
-                merge_sub_analysis_csvs_to_parquet(analysis)
+                merge_sub_analysis_csvs_to_parquet(analysis, job_list)
             move_job_results_to_storage(analysis, job_list)
             insert_sub_analysis_results_to_db(analysis)
         except Exception as e:
@@ -1328,10 +1394,10 @@ def submit_finalize_sub_analysis_kube(
             )
             Database.get_instance().set_sub_analysis_error(analysis, str(e))
         finally:
-            with _finalize_in_flight_subs_kube_lock:
-                _finalize_in_flight_subs_kube.discard(analysis.sub_id)
+            with _finalize_in_flight_subs_lock:
+                _finalize_in_flight_subs.discard(analysis.sub_id)
 
-    _finalize_executor_kube.submit(worker)
+    _finalize_executor.submit(worker)
     return True
 
 
@@ -1491,7 +1557,7 @@ def run_server_processing_kube(cluster: str) -> None:
                 logging.warning("Analysis for sub_id %s not found; skipping.", sub_id)
                 continue
 
-            submit_finalize_sub_analysis_kube(analysis, job_list, merge_csvs=True)
+            submit_finalize_sub_analysis(analysis, job_list, merge_csvs=True)
 
         handle_finished_analyses(cluster)
 
@@ -1523,7 +1589,7 @@ def run_server_processing_hpc(cluster: str) -> None:
                 logging.warning(f"Analysis for sub_id {sub_id} not found; skipping finalize.")
                 continue
 
-            submit_finalize_sub_analysis_kube(analysis, job_list)
+            submit_finalize_sub_analysis(analysis, job_list)
 
         # Optionally mark full analyses finished for the selected cluster
         handle_finished_analyses(cluster)
