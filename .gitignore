@@ -5,3 +5,7 @@ password*
 kube_config/*
 *configs.yaml
 *.sif
+
+# local Claude Code files
+CLAUDE.md
+.claude/
