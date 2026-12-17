@@ -1,8 +1,9 @@
 from __future__ import annotations
 import logging
 import json
+import re
 import error_utils
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from psycopg2 import pool
 from psycopg2.extras import RealDictCursor
 import threading
@@ -10,50 +11,54 @@ import threading
 # -----------------------------------------------------------------------------
 # Helper Function for Z Filter Parsing
 # -----------------------------------------------------------------------------
-def parse_string_of_num_and_ranges(input_str: str) -> List[int]:
+_Z_ELEMENT_RE = re.compile(r'(-?\d+)(?:\s*-\s*(-?\d+))?')
+
+
+def parse_z_spec(spec: Any) -> Optional[List[Tuple[int, int]]]:
     """
-    Take a string like '2-5,7,15-17,12' and turn it into a sorted list:
-    [2, 3, 4, 5, 7, 12, 15, 16, 17]
+    Parse a z filter from analysis meta.
+
+    'all' (any case) -> None, meaning every z plane.
+    '2-5,7,10'       -> [(2, 5), (7, 7), (10, 10)]
+    Ranges are kept as (low, high) pairs and not expanded, so a range far
+    beyond the real planes (e.g. '0-100000') costs nothing.
+    Raises ValueError for anything else.
     """
-    if input_str.startswith("-"):
-        # Single negative (or signed) value; log friendly message and re-raise on error
-        try:
-            return [int(input_str)]
-        except Exception as e:
-            msg = (
-                f"Invalid z filter '{input_str}'; expected a single integer "
-                "or comma-separated ranges like '2-5,7,10-12'."
+    text = str(spec).strip()
+    if text.lower() == 'all':
+        return None
+
+    intervals: List[Tuple[int, int]] = []
+    for element in text.split(','):
+        element = element.strip()
+        if not element:
+            continue
+        match = _Z_ELEMENT_RE.fullmatch(element)
+        if not match:
+            raise ValueError(
+                f"Invalid z filter '{text}': '{element}' is not an integer or a range. "
+                "Use 'all' or comma-separated integers/ranges like '2-5,7,10-12'."
             )
-            logging.error(msg, exc_info=True)
-            raise ValueError(msg) from e
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) is not None else start
+        intervals.append((min(start, end), max(start, end)))
 
-    numbers = set()
-    try:
-        for element in input_str.split(','):
-            element = element.strip()
-            if not element:
-                continue
-            parts = [int(x) for x in element.split('-')]
-            if len(parts) > 2:
-                raise ValueError(
-                    f"Invalid range element '{element}' in z filter '{input_str}' "
-                    "(too many '-' characters)."
-                )
-            if len(parts) == 1:
-                numbers.add(parts[0])
-            else:
-                start, end = parts
-                for part in range(min(start, end), max(start, end) + 1):
-                    numbers.add(part)
-    except Exception as e:
-        msg = (
-            f"Invalid z filter '{input_str}'; expected comma-separated integers "
-            "or ranges like '2-5,7,10-12'."
-        )
-        logging.error(msg, exc_info=True)
-        raise ValueError(msg) from e
+    if not intervals:
+        raise ValueError(f"Invalid z filter '{text}': no z values given.")
+    return intervals
 
-    return sorted(list(numbers))
+
+def select_z_planes(spec: Any, available: List[int]) -> List[int]:
+    """
+    Return the planes in `available` that the z filter `spec` asks for, sorted.
+    Requested values the acquisition doesn't have are ignored (out-of-bounds
+    ranges are clipped), so the result can be empty.
+    """
+    intervals = parse_z_spec(spec)
+    planes = sorted(set(available))
+    if intervals is None:
+        return planes
+    return [z for z in planes if any(low <= z <= high for low, high in intervals)]
 
 # -----------------------------------------------------------------------------
 # Image Wrapper Class
@@ -207,43 +212,35 @@ class Database:
             return True
 
     # -------------------------------------------------------------------------
-    # New Method: Get the First (Minimum) Z Plane.
+    # Z planes of a plate acquisition.
     # -------------------------------------------------------------------------
-    def get_middle_z_plane(self, acq_id) -> Optional[Any]:
-        logging.debug(f'Fetching minimum z-plane for plate acquisition ID: {acq_id}')
-        conn = None
+    def get_z_planes(self, acq_id) -> List[int]:
+        """
+        Sorted distinct z values of the images in a plate acquisition
+        (index-only scan on idx_plate_acquisition_id_z). Database errors are
+        raised, not turned into an empty list: an empty z filter would
+        otherwise mean "no filter" further down.
+        """
+        conn = self.get_connection()
         try:
-            conn = self.get_connection()
             with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-                # Get a sorted list of unique z values
-                query = """
-                        SELECT DISTINCT z
-                        FROM images
-                        WHERE plate_acquisition_id = %s
-                        ORDER BY z ASC
-                        """
-                logging.info('Executing query: %s with ID: %s', query.strip(), acq_id)
-                cursor.execute(query, (acq_id,))
-                results = cursor.fetchall()
-
-                # Create a list of unique z values
-                z_values = [row['z'] for row in results]
-
-                if z_values:
-                    # Determine the middle index (using lower middle for even counts)
-                    middle_index = (len(z_values) - 1) // 2
-                    logging.info(f"Total unique z values: {len(z_values)}. Middle index: {middle_index}")
-                    return z_values[middle_index]
-                else:
-                    logging.warning('No distinct z values found for plate acquisition ID: %s', acq_id)
-                    return None
-
-        except Exception as e:
-            logging.error(f"Error fetching first z plane: {e}")
-            return None
+                cursor.execute(
+                    "SELECT DISTINCT z FROM images WHERE plate_acquisition_id = %s ORDER BY z ASC",
+                    (acq_id,),
+                )
+                return [row['z'] for row in cursor.fetchall()]
         finally:
-            if conn:
-                self.release_connection(conn)
+            self.release_connection(conn)
+
+    def get_middle_z_plane(self, acq_id) -> Optional[Any]:
+        z_values = self.get_z_planes(acq_id)
+        if not z_values:
+            logging.warning('No distinct z values found for plate acquisition ID: %s', acq_id)
+            return None
+        # Lower middle for even counts
+        middle_index = (len(z_values) - 1) // 2
+        logging.info(f"Total unique z values: {len(z_values)}. Middle index: {middle_index}")
+        return z_values[middle_index]
 
     # -------------------------------------------------------------------------
     # New Method: Get Images for an Analysis.
@@ -812,13 +809,30 @@ class Analysis:
 
     def z_filter(self) -> List[Any]:
         """
-        Return a list of z values from the metadata if available;
-        otherwise, fetch the first z plane from the database and return it in a list.
-        The metadata z filter is expected to be a string like '2-5,7,15-17,12'.
+        Return the z planes to analyse, from meta['z']:
+        - missing or empty: the middle plane of the acquisition
+        - 'all': every plane of the acquisition
+        - '2-5,7,15-17': those planes; values the acquisition doesn't have are
+          ignored, so out-of-bounds ranges are clipped
+        Raises ValueError when meta['z'] is malformed or matches no plane
+        (the caller records it as the sub-analysis error).
         """
         analysis_meta = self.meta
-        if 'z' in analysis_meta:
-            return parse_string_of_num_and_ranges(analysis_meta['z'])
+        z_spec = analysis_meta.get('z')
+        if z_spec is not None and str(z_spec).strip() != '':
+            parse_z_spec(z_spec)  # fail on a malformed spec before touching the DB
+            available = Database.get_instance().get_z_planes(self.plate_acquisition_id)
+            selected = select_z_planes(z_spec, available)
+            if not selected:
+                raise ValueError(
+                    f"z filter '{z_spec}' matches none of the z planes of plate acquisition "
+                    f"{self.plate_acquisition_id} (available: {available or 'none, no images yet'})"
+                )
+            logging.info(
+                "z filter '%s' for sub_id=%s: using %d of %d planes %s",
+                z_spec, self.sub_id, len(selected), len(available), selected,
+            )
+            return selected
         else:
             if not self.plate_acquisition_id:
                 logging.error("Missing or wrong plate_acquisition_id in analysis data")
